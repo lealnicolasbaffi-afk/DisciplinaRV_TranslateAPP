@@ -1,5 +1,70 @@
 # Android — versão 0.2.0
 
+## Captura real periódica e acompanhamento visual — 16/11/2026
+
+Substitui o comportamento da seção anterior após relato de que o resultado ainda
+parecia igual ao OCR contínuo. A câmera agora habilita apenas preview; a cada 12 s
+captura um bitmap real e chama a mesma função de OCR/tradução usada na pausa.
+Não exige consenso de OCR ou identidade temporal de regiões para iniciar captura.
+O resultado anterior permanece durante o processamento e é substituído em lote.
+Contador de capturas e contagem regressiva tornam as atualizações observáveis.
+
+Entre capturas, comparação de patches em previews reduzidos e ajuste afim robusto
+acompanham os cantos sem OCR/tradução adicionais. O trabalho visual ocorre em
+Dispatchers.Default. A transformação acumulada durante OCR/tradução também é
+aplicada antes de apresentar o novo lote. Perda de correspondência invalida o lote
+pendente e oculta a sobreposição após 800 ms; o próximo ciclo tenta novamente.
+Não é registro 3D ou homografia completa: perspectiva forte, oclusões e objetos
+independentes podem invalidar o ajuste. Validação perceptiva permanece pendente.
+
+Build principal/instrumentação e lint passaram. Testes JVM: 46 contabilizados,
+44 aprovados e 2 ignorados por fixtures Vosk ausentes. Os testes novos verificam
+o agendamento independente de OCR, movimento de superfície, imagem estática e
+rejeição de imagem sem correspondências. APK instalado preservando dados no
+Samsung SM-S926B. Quatro testes instrumentados passaram: três de OCR/projeção e
+um que envia a mesma imagem sintética à função efetivamente usada pela Activity
+nos modos automático e pausado, verificando tradução e quadriláteros iguais.
+Esse teste controla a imagem e suspende o loop da câmera; não certifica a qualidade
+do acompanhamento físico nem o ciclo completo sobre uma cena real.
+
+## Seleção de leitura e tradução periódica — 16/11/2026
+
+Modo ao vivo agora seleciona conteúdo confirmado em uma janela de 900 ms e
+inicia ciclos de tradução com intervalo mínimo de 12 s. A seleção favorece
+caracteres maiores e quantidade de texto confirmado; não é medição de nitidez.
+O conteúdo traduzido é publicado em lote e associado à identidade da região,
+enquanto o OCR continua atualizando os cantos com intervalo mínimo de 180 ms.
+Pequenas variações textuais preservam a tradução; mudança relevante ou perda
+da região a oculta. Não há âncora 3D nem fluxo óptico. Congelamento traduz
+imediatamente sem aguardar o intervalo. Troca de idioma, retomada e saída limpam
+o ciclo e as associações. A opacidade permanece plena por 250 ms após uma leitura
+para evitar pulsação entre análises; o limite de expiração continua em 450 ms.
+
+Build principal/instrumentação e lint passaram. Testes JVM: 45 contabilizados,
+43 aprovados e 2 ignorados por fixtures ausentes, incluindo quatro novos testes
+de seleção, intervalo, mudança de cena e reinício. APK instalado no SM-S926B
+preservando dados. Os três testes instrumentados de OCR/projeção passaram no
+aparelho com esta versão. Qualidade perceptiva e acompanhamento em uso real ainda
+precisam de conferência; reduzir a frequência não demonstra por si só melhoria.
+
+## Coordenadas do OCR ao vivo em retrato — 16/11/2026
+
+Após relato de regiões giradas no modo ao vivo e necessidade de congelar para
+traduzir, substituído o caminho de transformação implícita do MlKitAnalyzer por
+reconhecimento direto com a rotação do ImageProxy e conversão explícita dos quatro
+cantos para o PreviewView. ImageProxyTransformFactory considera a imagem inteira
+rotacionada; CoordinateTransform aplica a projeção para o recorte do preview.
+A tela continua em retrato e a tradução continua automática após confirmação
+temporal. O congelamento permanece opcional.
+
+Build do app e da instrumentação e lint passaram. Testes JVM: 41 contabilizados,
+39 aprovados e 2 ignorados. APK instalado preservando dados no Samsung SM-S926B.
+Três testes instrumentados de câmera passaram: OCR sintético, projeção na superfície
+e novo caso de cantos horizontais com rotação de sensor de 90/270 graus e recorte.
+O novo teste verifica a transformação matemática; não usa a câmera física.
+A conferência ao vivo com texto real pelo usuário ainda está pendente e deve
+verificar alinhamento, confirmação e tradução sem congelar, mantendo o celular em pé.
+
 ## Correção de configuração e centralização — 13/11/2026
 
 Configuração agora abre em diálogo rolável, em vez de expandir um painel fora

@@ -122,7 +122,7 @@ internal class TextRegionTracker {
     fun snapshot(now: Long): List<TrackedText> = tracks.mapNotNull { track ->
         val age = now - track.lastSeen
         if (age !in 0..HOLD_MS) null else {
-            val opacity = if (age <= 65) 1f else (1f - (age - 65).toFloat() / (HOLD_MS - 65)).coerceIn(0f, 1f)
+            val opacity = if (age <= 250) 1f else (1f - (age - 250).toFloat() / (HOLD_MS - 250)).coerceIn(0f, 1f)
             TrackedText(track.id, track.accepted ?: track.candidate, track.quad, opacity,
                 track.accepted != null && track.showAccepted)
         }
@@ -131,6 +131,7 @@ internal class TextRegionTracker {
     companion object {
         const val HOLD_MS = 450L
         fun key(text: String) = text.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        fun sameContent(a: String, b: String) = similarity(key(a), key(b)) >= 0.85f
         private fun similarity(a: String, b: String): Float {
             if (a == b) return 1f
             // Bound matching cost even for large paragraphs.

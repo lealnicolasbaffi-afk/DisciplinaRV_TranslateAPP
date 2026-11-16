@@ -6,12 +6,20 @@ A tela da câmera permanece na vertical (retrato), mesmo ao girar o celular.
 Aponte para texto impresso e use boa iluminação. Toque na imagem para focar e
 use dois dedos para ampliar. O app mantém a tela ligada enquanto esta tela está aberta.
 
-A leitura é confirmada em mais de um reconhecimento antes de traduzir. As regiões
-mantêm identidade entre leituras; pequenos tremores são suavizados e movimentos
-maiores são acompanhados mais rapidamente. Mudanças relevantes no texto escondem
-a tradução anterior até confirmar o conteúdo novo. Uma falha breve de OCR não
-apaga imediatamente a região; regiões sem confirmação visual expiram em até 450 ms.
-A associação para retomar uma região pode durar até 1,2 s, mas não a mantém desenhada.
+O modo ao vivo captura **um bitmap real do preview a cada 12 segundos**, sem
+congelar a visualização. A primeira captura ocorre assim que a câmera transmite
+e o idioma está disponível. OCR e tradução usam a mesma função do modo pausado,
+sem exigir votos ou identificadores do OCR contínuo. Cada lote substitui o anterior
+somente quando termina. A tela mostra “Captura N traduzida” e uma contagem regressiva;
+mesmo um conteúdo idêntico é recapturado, reaproveitando traduções em cache.
+
+Entre capturas, o texto traduzido permanece e seus cantos acompanham o movimento
+visual da imagem por comparação de pequenos patches em previews em tons de cinza.
+O processamento ocorre fora da thread da interface. Um ajuste afim com rejeição
+de correspondências inconsistentes estima translação, rotação e escala. Não há
+novo OCR ou tradução nesse acompanhamento. Perda de acompanhamento por mais de
+800 ms oculta o painel; uma captura cuja referência se perdeu durante o processamento
+é descartada. A recuperação do conteúdo aguarda a próxima captura periódica.
 
 A tradução é ajustada dentro dos quatro cantos do texto detectado, respeitando
 inclinação e perspectiva. Um painel claro cobre a área original; fonte e quebras
@@ -32,24 +40,23 @@ Depois de preparar, teste em modo avião com Wi-Fi desligado. A câmera não sal
 fotos, texto reconhecido ou medições de conversa. Nenhum frame é enviado a um
 serviço remoto pelo aplicativo.
 
-CameraX 1.4.2 usa a câmera traseira e `MlKitAnalyzer` com coordenadas da
-`PreviewView`, incluindo recorte e rotação. Solicita resolução próxima de 1280×960;
-a resolução efetiva depende do aparelho. Frames antigos são descartados com
-KEEP_ONLY_LATEST. Até 12 blocos por frame, de até 1.500 caracteres cada, são
-considerados. Regiões inválidas ou de baixa confiança são rejeitadas. Traduções
-são serializadas e mantidas em cache limitado a 128 textos normalizados por
-sessão/direção; layouts são limitados a 64 entradas e o rastreador a 48 regiões.
-Trocar direção ou sair invalida resultados pendentes. A orientação da tela da
-câmera é fixada em retrato.
+CameraX 1.4.2 usa a câmera traseira apenas para preview. O OCR recebe o bitmap
+já orientado do PreviewView com rotação zero, exatamente como na pausa. Até 12
+blocos por captura são considerados. Traduções ficam em cache de até 128 textos
+por sessão/direção. O rastreamento usa previews reduzidos a 240 pixels de largura,
+com intervalo mínimo de 180 ms, sem guardar fotos na galeria. Trocar idioma,
+pausar/retomar ou sair invalida operações e referências anteriores.
 
 ## Limites
 
-O acompanhamento é temporal em coordenadas da imagem, baseado nos cantos do OCR,
-associação espacial e consistência textual. **Não é uma âncora 3D persistente nem
-rastreamento por fluxo óptico entre frames de OCR.** Movimentos rápidos, oclusão,
-desfoque e baixa luz podem causar atraso ou perda da região. Também não há
-reconstrução da textura original por baixo do texto. A referência visual desejada
-é tradução sobre a superfície; não foi demonstrada equivalência ao Google Lens.
+O acompanhamento é visual 2D por patches e transformação afim; **não é uma âncora
+3D nem homografia projetiva completa**. Mudanças fortes de perspectiva, movimento
+rápido, reflexos, superfícies sem textura e oclusões podem causar perda ou deriva.
+Vários objetos movendo-se independentemente podem invalidar o ajuste global.
+A câmera continua ao vivo enquanto a tradução é calculada; o movimento observado
+durante esse período também é aplicado aos cantos antes de publicar o resultado.
+Não há reconstrução da textura original. A qualidade perceptiva exige teste físico;
+os testes sintéticos não demonstram equivalência a aplicativos comerciais.
 
 ## Verificação física
 
@@ -60,7 +67,7 @@ reconstrução da textura original por baixo do texto. A referência visual dese
    dos cantos, fonte e quebras de linha.
 4. Inclinar a folha e mover lateralmente devagar: verificar perspectiva e atraso.
 5. Trocar “EXIT” por “ENTRY” no mesmo lugar: a tradução antiga deve desaparecer
-   antes da confirmação nova. Repetir com duas placas de texto igual lado a lado.
+   e o conteúdo novo deve aparecer na captura periódica seguinte. Repetir com duas placas de texto igual lado a lado.
 6. Cobrir o texto, sair do enquadramento e fazer um movimento rápido; verificar
    que traduções sem região visível não permanecem indefinidamente na tela.
 7. Congelar, mover o aparelho, trocar direção e preparar tradução se necessário:

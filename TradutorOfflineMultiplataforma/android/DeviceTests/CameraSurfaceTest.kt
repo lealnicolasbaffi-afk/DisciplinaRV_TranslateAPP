@@ -4,6 +4,15 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.util.Size
+import androidx.camera.core.ImageInfo
+import androidx.camera.core.ImageProxy
+import androidx.camera.view.transform.CoordinateTransform
+import androidx.camera.view.transform.ImageProxyTransformFactory
+import androidx.camera.view.transform.OutputTransform
+import java.lang.reflect.Proxy
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.android.gms.tasks.Tasks
@@ -18,6 +27,47 @@ import java.util.concurrent.TimeUnit
 /** Synthetic images only: no camera permission, user photos, models or saved measurements. */
 @RunWith(AndroidJUnit4::class)
 class CameraSurfaceTest {
+    @androidx.annotation.OptIn(androidx.camera.view.TransformExperimental::class)
+    @Test fun portraitOcrCornersMapToPreviewWithoutTurningVertical() {
+        // Landscape sensor, portrait display. Include a crop to exercise FILL_CENTER.
+        for (rotation in listOf(90, 270)) {
+            val info = Proxy.newProxyInstance(ImageInfo::class.java.classLoader,
+                arrayOf(ImageInfo::class.java)) { _, method, _ ->
+                when (method.name) {
+                    "getRotationDegrees" -> rotation
+                    else -> error("Unexpected ImageInfo call: ${method.name}")
+                }
+            } as ImageInfo
+            val frame = Proxy.newProxyInstance(ImageProxy::class.java.classLoader,
+                arrayOf(ImageProxy::class.java)) { _, method, _ ->
+                when (method.name) {
+                    "getWidth" -> 1280
+                    "getHeight" -> 960
+                    "getCropRect" -> Rect(160, 0, 1120, 960)
+                    "getImageInfo" -> info
+                    else -> error("Unexpected ImageProxy call: ${method.name}")
+                }
+            } as ImageProxy
+            val factory = ImageProxyTransformFactory().apply {
+                isUsingRotationDegrees = true
+                isUsingCropRect = false
+            }
+            // Independent expected sensor-to-display mapping for the cropped viewport.
+            val targetMatrix = Matrix().apply {
+                setValues(if (rotation == 90) floatArrayOf(0f, -240f, 240f,
+                    240f, 0f, 240f, 0f, 0f, 1f)
+                else floatArrayOf(0f, 240f, 240f,
+                    -240f, 0f, 240f, 0f, 0f, 1f))
+            }
+            val transform = CoordinateTransform(factory.getOutputTransform(frame),
+                OutputTransform(targetMatrix, Size(960, 960)))
+            // A horizontal text line in the upright OCR image must remain horizontal.
+            val corners = floatArrayOf(100f, 260f, 700f, 260f, 700f, 360f, 100f, 360f)
+            transform.mapPoints(corners)
+            assertArrayEquals(floatArrayOf(50f, 50f, 350f, 50f, 350f, 100f, 50f, 100f), corners, 0.01f)
+        }
+    }
+
     @Test fun translatedPanelStaysInsidePerspectiveSurface() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {

@@ -8,7 +8,6 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.SystemClock
-import android.util.Size
 import android.view.MotionEvent
 import android.view.View
 import android.widget.ImageView
@@ -21,20 +20,17 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.mlkit.vision.MlKitAnalyzer
 import androidx.camera.view.LifecycleCameraController
 import androidx.camera.view.PreviewView
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
-import androidx.core.content.ContextCompat
 import br.edu.tradutoroffline.domain.Direction
 import br.edu.tradutoroffline.services.translation.LocalTranslation
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.*
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** Camera frames and OCR stay on-device. Only explicit preparation can download a model. */
 class CameraTranslationActivity : ComponentActivity() {
@@ -53,15 +49,20 @@ class CameraTranslationActivity : ComponentActivity() {
     private var generation = 0
     private var translationJob: Job? = null
     private var preparationJob: Job? = null
-    private val tracker = TextRegionTracker()
-    private var visible = emptyList<TrackedText>()
+    private val surfaceTracker = SurfaceMotionTracker()
+    private val captureCycle = LiveTranslationCycle()
+    private var rows = emptyList<OverlayText>()
+    private var motionHistory = mutableListOf<SurfaceMotionTracker.Motion>()
+    private var surfaceEpoch = 0
+    private var lastTrackedAt = 0L
+    private var snapshotNumber = 0
+    private var captureMessage = "Aponte para um texto."
     private lateinit var frozenImage: ImageView
     private lateinit var freezeButton: Button
     private var frozen = false
     private var frozenBitmap: Bitmap? = null
     private var expiryJob: Job? = null
     private var readinessJob: Job? = null
-    private var analysisGeneration = 0
     private val cache = object : LinkedHashMap<String, String>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 128
     }
@@ -121,7 +122,7 @@ class CameraTranslationActivity : ComponentActivity() {
             direction = if (direction == Direction.EN_PT) Direction.PT_EN else Direction.EN_PT
             directionButton.text = cameraDirectionLabel()
             directionButton.contentDescription = "${direction.label}. Toque para inverter os idiomas."
-            cache.clear(); tracker.clear(); visible = emptyList(); overlay.show(emptyList())
+            cache.clear(); resetLiveCapture()
             if (frozen) recognizeFrozen()
             status.text = if (ready) "Aponte para um texto e mantenha a câmera estável." else "Prepare a tradução com Wi-Fi."
         }
@@ -169,11 +170,8 @@ class CameraTranslationActivity : ComponentActivity() {
         setContentView(body)
         camera = LifecycleCameraController(this).apply {
             cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-            setEnabledUseCases(androidx.camera.view.CameraController.IMAGE_ANALYSIS)
-            imageAnalysisBackpressureStrategy = ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
-            imageAnalysisResolutionSelector = ResolutionSelector.Builder()
-                .setResolutionStrategy(ResolutionStrategy(Size(1280, 960),
-                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
+            // Only preview: OCR reads actual preview bitmaps, exactly like manual pause.
+            setEnabledUseCases(0)
             isTapToFocusEnabled = true
             isPinchToZoomEnabled = true
         }
@@ -186,8 +184,8 @@ class CameraTranslationActivity : ComponentActivity() {
         preview.keepScreenOn = true
         expiryJob = scope.launch {
             while (isActive) {
-                delay(50)
-                if (!frozen) { visible = tracker.snapshot(now()); drawLatest() }
+                if (!frozen) updateLivePreview()
+                delay(180)
             }
         }
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
@@ -195,7 +193,7 @@ class CameraTranslationActivity : ComponentActivity() {
         readinessJob = scope.launch {
             try {
                 ready = translator.isReady()
-                if (active) { drawLatest(); translateVisible() }
+                if (active) { drawLatest() }
                 if (active) status.text = if (ready) "Aponte para um texto e mantenha a câmera estável."
                     else "OCR disponível. Toque em Baixar idioma para baixar o idioma."
             } catch (error: Exception) { if (active) status.text = error.message }
@@ -204,7 +202,6 @@ class CameraTranslationActivity : ComponentActivity() {
 
     private fun startCamera() {
         try {
-            installAnalyzer()
             camera.bindToLifecycle(this)
         } catch (error: Exception) {
             status.text = "Câmera indisponível. Feche outros apps de câmera e reabra esta tela. ${error.message.orEmpty()}"
@@ -220,39 +217,75 @@ class CameraTranslationActivity : ComponentActivity() {
         if (points.size != 4) return@mapNotNull null
         val confidence = block.lines.map { it.confidence }.filter { it > 0f }.average()
             .takeIf { !it.isNaN() }?.toFloat() ?: 1f
-        TextObservation(block.text, TextQuad(points.map { Vertex(it.x.toFloat(), it.y.toFloat()) }), confidence)
+        val coordinates = points.flatMap { listOf(it.x.toFloat(), it.y.toFloat()) }.toFloatArray()
+        TextObservation(block.text, TextQuad(coordinates.toList().chunked(2).map { Vertex(it[0], it[1]) }), confidence)
     }.take(12)
 
-    private fun installAnalyzer() {
-        val token = ++analysisGeneration
-        val executor = ContextCompat.getMainExecutor(this)
-        camera.setImageAnalysisAnalyzer(executor, MlKitAnalyzer(
-            listOf(recognizer), ImageAnalysis.COORDINATE_SYSTEM_VIEW_REFERENCED, executor
-        ) { result ->
-            if (!active || frozen || token != analysisGeneration) return@MlKitAnalyzer
-            val text = result.getValue(recognizer)
-            visible = tracker.update(if (text == null) emptyList() else observations(text), now())
-            drawLatest()
-            translateVisible()
-        })
+    private fun resetLiveCapture() {
+        captureCycle.reset(); surfaceTracker.reset(); surfaceEpoch++
+        motionHistory.clear(); rows = emptyList(); lastTrackedAt = 0
+        snapshotNumber = 0; captureMessage = "Aponte para um texto."
+        drawLatest()
+    }
+
+    private suspend fun updateLivePreview() {
+        if (preview.previewStreamState.value != PreviewView.StreamState.STREAMING) return
+        val bitmap = preview.bitmap ?: return
+        val token = generation
+        val width = 240
+        val height = (bitmap.height.toFloat() / bitmap.width * width).toInt().coerceAtLeast(32)
+        val small = Bitmap.createScaledBitmap(bitmap, width, height, true)
+        val pixels = IntArray(width * height)
+        small.getPixels(pixels, 0, width, 0, 0, width, height)
+        if (small !== bitmap) small.recycle()
+        val gray = IntArray(pixels.size) { i ->
+            val color = pixels[i]
+            ((color shr 16 and 255) * 77 + (color shr 8 and 255) * 150 + (color and 255) * 29) shr 8
+        }
+        val motion = withContext(Dispatchers.Default) {
+            surfaceTracker.update(SurfaceMotionTracker.Frame(width, height, gray))
+        }
+        if (!active || frozen || generation != token) { bitmap.recycle(); return }
+        val instant = now()
+        if (motion != null) {
+            motionHistory += motion
+            rows = rows.map { it.copy(quad = motion.map(it.quad)) }.filter { it.quad.valid() }
+            lastTrackedAt = instant
+        } else {
+            // Do not attach a translation to an unrelated image after tracking is lost.
+            surfaceEpoch++; motionHistory.clear()
+            if (instant - lastTrackedAt > 800) rows = emptyList()
+        }
+        drawLatest()
+        if (ready && translationJob?.isActive != true && captureCycle.claim(instant)) {
+            motionHistory.clear()
+            processSnapshot(bitmap, false, width.toFloat() / bitmap.width,
+                surfaceEpoch, 0)
+        } else if (translationJob?.isActive != true) {
+            motionHistory.clear()
+            bitmap.recycle()
+        } else bitmap.recycle()
+        if (ready && translationJob?.isActive != true) {
+            val seconds = ((captureCycle.remaining(instant) + 999) / 1000)
+            status.text = "$captureMessage • nova captura em ${seconds}s"
+        }
     }
 
     private fun toggleFreeze() {
         if (frozen) {
-            frozen = false; generation++; analysisGeneration++
+            frozen = false; generation++
             translationJob?.cancel(); translationJob = null
             frozenImage.setImageDrawable(null); frozenImage.visibility = View.GONE
             frozenBitmap = null
-            tracker.clear(); visible = emptyList(); drawLatest()
+            resetLiveCapture()
             AppUi.icon(freezeButton, "pause", "Congelar imagem para ler", primary = true)
-            installAnalyzer()
             status.text = "Ao vivo • toque para focar; use dois dedos para ampliar."
         } else {
             val bitmap = preview.bitmap
             if (bitmap == null) { status.text = "Aguarde a câmera iniciar antes de congelar."; return }
-            frozen = true; generation++; analysisGeneration++
+            frozen = true; generation++
+            resetLiveCapture()
             translationJob?.cancel(); translationJob = null
-            camera.clearImageAnalysisAnalyzer()
             frozenBitmap = bitmap
             frozenImage.setImageBitmap(bitmap); frozenImage.visibility = View.VISIBLE
             AppUi.icon(freezeButton, "play", "Retomar câmera ao vivo", primary = true)
@@ -263,21 +296,58 @@ class CameraTranslationActivity : ComponentActivity() {
 
     private fun recognizeFrozen() {
         val bitmap = frozenBitmap ?: return
+        rows = emptyList(); drawLatest()
+        processSnapshot(bitmap, true, 1f, surfaceEpoch, 0)
+    }
+
+    /** Both automatic capture and manual pause use this exact bitmap/OCR/translation path. */
+    private fun processSnapshot(bitmap: Bitmap, paused: Boolean, scale: Float, epoch: Int, historyStart: Int) {
         val token = generation
-        tracker.clear(); visible = emptyList(); drawLatest()
-        status.text = "Lendo imagem congelada…"
-        recognizer.process(InputImage.fromBitmap(bitmap, 0))
-            .addOnSuccessListener { text ->
-                if (!active || !frozen || generation != token) return@addOnSuccessListener
-                val observations = observations(text)
-                val instant = now()
-                visible = tracker.stillImage(observations, instant)
-                drawLatest(); translateVisible()
-                status.text = if (visible.isEmpty()) "Nenhum texto legível. Retome a câmera e ajuste foco/iluminação."
-                    else "Imagem congelada • tradução alinhada à captura."
-            }.addOnFailureListener { error ->
-                if (active && frozen && generation == token) status.text = "Falha ao ler captura: ${error.message}"
+        val selectedDirection = direction
+        translationJob = scope.launch {
+            try {
+                status.text = if (paused) "Lendo imagem congelada…" else "Capturando e traduzindo imagem…"
+                val text = withTimeout(20_000) {
+                    suspendCancellableCoroutine<Text> { continuation ->
+                        recognizer.process(InputImage.fromBitmap(bitmap, 0))
+                            .addOnSuccessListener { if (continuation.isActive) continuation.resume(it) }
+                            .addOnFailureListener { if (continuation.isActive) continuation.resumeWithException(it) }
+                    }
+                }
+                val detected = observations(text).filter { it.quad.valid() }
+                val translated = mutableListOf<OverlayText>()
+                for ((index, region) in detected.withIndex()) {
+                    val key = TextRegionTracker.key(region.text)
+                    val value = if (ready) cache[key] ?: withTimeout(15_000) {
+                        translator.translate(region.text, selectedDirection)
+                    }.also { cache[key] = it } else null
+                    val quad = TextQuad(region.quad.corners.map { Vertex(it.x * scale, it.y * scale) })
+                    translated += OverlayText(index.toLong(), quad, value, 1f)
+                }
+                if (!active || generation != token || frozen != paused) return@launch
+                if (!paused && epoch != surfaceEpoch) {
+                    captureMessage = "Movimento forte; mantenha a câmera estável"
+                    return@launch
+                }
+                // Bring snapshot coordinates forward through motion observed during OCR/translation.
+                var projected: List<OverlayText> = translated
+                if (!paused) for (motion in motionHistory.drop(historyStart))
+                    projected = projected.map { it.copy(quad = motion.map(it.quad)) }
+                rows = projected
+                snapshotNumber++
+                lastTrackedAt = now()
+                captureMessage = if (rows.isEmpty()) "Captura $snapshotNumber: nenhum texto legível"
+                    else "Captura $snapshotNumber traduzida"
+                drawLatest()
+                status.text = if (paused) "Imagem congelada • tradução alinhada à captura." else captureMessage
+            } catch (cancelled: CancellationException) {
+                if (cancelled is TimeoutCancellationException && token == generation)
+                    status.text = "Leitura excedeu o tempo. A próxima captura tentará novamente."
+                else throw cancelled
+            } catch (error: Exception) {
+                if (active && token == generation) status.text = "Falha na captura: ${error.message}"
             }
+        }
     }
 
     private fun prepareTranslation() {
@@ -289,7 +359,8 @@ class CameraTranslationActivity : ComponentActivity() {
             try {
                 withTimeout(120_000) { translator.prepare() }
                 ready = true
-                drawLatest(); translateVisible()
+                drawLatest()
+                if (frozen) recognizeFrozen()
                 status.text = "Tradução preparada. Você já pode testar em modo avião."
             } catch (cancelled: CancellationException) {
                 if (cancelled is TimeoutCancellationException) status.text = "Download excedeu o tempo. Confira o Wi-Fi e tente novamente."
@@ -305,44 +376,14 @@ class CameraTranslationActivity : ComponentActivity() {
         val kind = if (ready) "check" else "download"
         if (prepare.contentDescription != label) AppUi.icon(prepare, kind, label, dark = true)
         prepare.isEnabled = !ready && preparationJob?.isActive != true
-        overlay.show(visible.map { OverlayText(it.id, it.quad,
-            if (it.confirmed) cache[TextRegionTracker.key(it.text)] else null, it.opacity) })
-    }
-
-    private fun translateVisible() {
-        if (!ready || translationJob?.isActive == true) return
-        val pending = visible.filter { it.confirmed }.map { it.text }.distinctBy { TextRegionTracker.key(it) }
-            .filter { !cache.containsKey(TextRegionTracker.key(it)) }
-        if (pending.isEmpty()) return
-        val token = generation
-        val selectedDirection = direction
-        translationJob = scope.launch {
-            try {
-                for (text in pending) {
-                    if (!active || token != generation) break
-                    if (visible.none { it.confirmed && TextRegionTracker.key(it.text) == TextRegionTracker.key(text) }) continue
-                    val translated = withTimeout(15_000) { translator.translate(text, selectedDirection) }
-                    if (!active || token != generation) break
-                    cache[TextRegionTracker.key(text)] = translated
-                    drawLatest() // Use the latest boxes, never geometry from an old frame.
-                }
-                if (active && token == generation) status.text = if (frozen) "Imagem congelada • tradução alinhada à captura." else "Ao vivo • toque para focar; use dois dedos para ampliar."
-            } catch (cancelled: CancellationException) {
-                if (cancelled is TimeoutCancellationException) {
-                    ready = false
-                    drawLatest()
-                    status.text = "Tradução excedeu o tempo. Toque em Baixar idioma para tentar novamente."
-                } else throw cancelled
-            } catch (error: Exception) {
-                ready = false
-                drawLatest()
-                status.text = "${error.message} Toque em Baixar idioma para tentar novamente."
-            }
-        }
+        val scale = if (frozen) 1f else preview.width / 240f
+        overlay.show(rows.map { row -> row.copy(quad = TextQuad(row.quad.corners.map {
+            Vertex(it.x * scale, it.y * scale)
+        })) })
     }
 
     override fun onStop() {
-        active = false; generation++; analysisGeneration++
+        active = false; generation++
         expiryJob?.cancel(); readinessJob?.cancel()
         preview.keepScreenOn = false
         frozen = false
@@ -350,10 +391,10 @@ class CameraTranslationActivity : ComponentActivity() {
         // A pending ML Kit task may still read the bitmap; let GC reclaim it safely.
         frozenBitmap = null
         AppUi.icon(freezeButton, "pause", "Congelar imagem para ler", primary = true)
-        tracker.clear()
+        resetLiveCapture()
         translationJob?.cancel(); preparationJob?.cancel()
-        camera.clearImageAnalysisAnalyzer(); camera.unbind()
-        visible = emptyList(); overlay.show(emptyList())
+        camera.unbind()
+        rows = emptyList(); overlay.show(emptyList())
         super.onStop()
     }
 
